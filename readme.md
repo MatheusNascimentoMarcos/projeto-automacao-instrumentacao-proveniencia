@@ -215,37 +215,40 @@ O nome de cada arquivo deve conter o nível (`coarse`, `medium`, `fine` ou `meta
 Exemplo real, com o `ETL.py` (1ª e 2ª execuções do `medium` com o template antigo, 3ª com o novo):
 
 ```text
-arquivo                      nível   E  A  Ag  nós  used  wGB  wDF  wAW  wIB  arestas  invariantes  truncado?
----------------------------  ------  -  -  --  ---  ----  ---  ---  ---  ---  -------  -----------  ---------
-ETL_provenance_coarse.json   coarse  4  3  1   8    3     3    3    3    0    12       OK           não
-ETL_provenance_medium.json   medium  1  1  1   3    1     0    0    1    0    2        OK           SUSPEITO
-ETL_provenance_medium2.json  medium  7  5  1   13   6     5    4    5    0    20       OK           não
-ETL_provenance_medium3.json  medium  9  7  1   17   8     8    6    7    0    29       OK           não
-ETL_provenance_fine.json     fine    2  3  1   6    1     2    0    3    0    6        OK           SUSPEITO
+arquivo                      nível   E  A  Ag  nós  used  wGB  wDF  wAW  wIB  arestas  arest. s/ wAW  invariantes  truncado?
+---------------------------  ------  -  -  --  ---  ----  ---  ---  ---  ---  -------  -------------  -----------  ---------
+ETL_provenance_coarse.json   coarse  4  3  1   8    3     3    3    3    0    12       9              OK           não
+ETL_provenance_medium.json   medium  1  1  1   3    1     0    0    1    0    2        1              OK           SUSPEITO
+ETL_provenance_medium2.json  medium  7  5  1   13   6     5    4    5    0    20       15             OK           não
+ETL_provenance_medium3.json  medium  9  7  1   17   8     8    6    7    0    29       22             OK           não
+ETL_provenance_fine.json     fine    2  3  1   6    1     2    0    3    0    6        3              OK           SUSPEITO
 ```
 
 | Seção | O que mostra |
 | :--- | :--- |
-| **RESUMO** | Uma linha por grafo: contagens (E = entidades, A = atividades, Ag = agentes; `wGB` = `wasGeneratedBy`, `wDF` = `wasDerivedFrom`, `wAW` = `wasAssociatedWith`, `wIB` = `wasInformedBy`), estado das invariantes (`OK` ou `FALHA(tipagem, aciclicidade, unicidade, precedencia)`) e se há suspeita de truncamento. |
+| **RESUMO** | Uma linha por grafo: contagens (E = entidades, A = atividades, Ag = agentes; `wGB` = `wasGeneratedBy`, `wDF` = `wasDerivedFrom`, `wAW` = `wasAssociatedWith`, `wIB` = `wasInformedBy`), total de arestas e arestas sem `wasAssociatedWith` (coluna `arest. s/ wAW`; como cada atividade tem uma `wAW`, essa coluna mede melhor o detalhe capturado), estado das invariantes (`OK` ou `FALHA(tipagem, aciclicidade, unicidade, precedencia)`) e se há suspeita de truncamento. |
 | **DIFERENÇAS** | Em relação ao baseline: variação de nós e arestas, atividades e entidades que existem só de um lado e, com `networkx`, se os grafos são isomorfos (só tipos e relações contam, não os nomes). |
-| **ALERTAS** | Detalhe das violações e dos sinais de truncamento de cada grafo. |
+| **ALERTAS E AVISOS** | Detalhe das violações e dos sinais de truncamento de cada grafo. Os **avisos** não são erros: indicam intervalos de tempo sobrepostos entre produtor e consumidor (a ordem exata não é verificável sem `time` nas relações) e atividades-invólucro, isto é, atividades que contêm outras (por exemplo, a chamada de uma função que envolve as suas etapas). |
 | **POR NÍVEL** | Mínimo, média e máximo de nós e arestas por nível e o número de **classes estruturais** (grupos de grafos isomorfos). Mais de uma classe no mesmo nível indica variação entre execuções. |
 
-**Suspeita de truncamento** significa uma destas situações: (a) há atividade que não gerou nenhuma entidade; (b) nenhuma entidade com nome compatível com `--saida-regex` foi gerada.
+**Suspeita de truncamento** significa uma destas situações: (a) há uma atividade que não gerou nenhuma entidade e que **não é invólucro** de outras atividades (chamadas de função que não retornam dados, como o `main`, não contam); (b) nenhuma entidade com nome compatível com `--saida-regex` foi gerada.
 
-**Código de saída:** o script retorna `1` se algum grafo violar uma invariante (útil para automatizar) e `0` caso contrário. A suspeita de truncamento não altera o código de saída.
+**Precedência temporal (3.3):** quando as relações `used` e `wasGeneratedBy` têm o atributo `time`, o script exige `tempo(gera E) <= tempo(usa E)`. Sem ele, só há violação certa se quem usa terminar **antes** de quem gera começar. Intervalos sobrepostos, comuns em atividades aninhadas, aparecem como aviso, não como violação.
+
+**Código de saída:** o script retorna `1` se algum grafo violar uma invariante (útil para automatizar) e `0` caso contrário. A suspeita de truncamento e os avisos não alteram o código de saída.
 
 ### Checagem estática do script instrumentado (`--script`)
 
 Lê o código sem executá-lo e aponta problemas que costumam causar grafos truncados:
 
 * `[ALERTA]`: o helper `_attr` não está definido; há `json.dumps(...)` sem `default=str`; algum atributo de `d.entity(...)` não passa por `_attr(...)`; ou não há `serialize`.
+* O helper `_df_meta` só é necessário se o script usa DataFrame; o relatório informa se ele existe, e `d.entity(id, _df_meta(df))` é aceito como forma válida de atributos.
 * `[INFO]`: há chamadas `prov` dentro de um `try/except Exception` do script original. Não é um erro, mas uma exceção da instrumentação ali seria engolida e truncaria o grafo sem aviso. O `analisar_prov.py` ajuda a detectar essa situação depois da execução.
 
 ### Limitações
 
 * Os sinais de truncamento são **heurísticos** e podem dar falso negativo. No exemplo acima, o `fine` só foi apanhado pelo sinal (a), porque `arquivo_saida_v2` tem "saida" no nome e uma origem. Ajuste `--saida-regex` ao padrão de nomes do seu script.
-* A precedência temporal (3.3) usa `startTime` e `endTime` das atividades, não o atributo `time` das arestas.
+* Sem o atributo `time` nas relações, a precedência temporal (3.3) é checada só pelos intervalos das atividades e, por isso, é uma verificação parcial: ela detecta ordens impossíveis, mas não inconsistências dentro de atividades sobrepostas.
 * O script lê o JSON gerado pela biblioteca `prov`; relações que ela não emite não são contadas.
 * As relações metamórficas continuam sendo validadas pelos scripts de teste da próxima parte, e não por este.
 
@@ -423,5 +426,5 @@ Todos os templates salvam o grafo em `provenance_w3c.json`. Um `provenance.json`
 * **Modelo do Gemini:** o nome do modelo está fixo em `instrument_workflow.py` (`models/gemini-pro-latest`). Use `python check_models.py` para listar os disponíveis.
 * **Novos níveis:** para criar uma nova granularidade, adicione o template em um novo arquivo, importe-o no `instrument_workflow.py`, registre-o no dicionário `TEMPLATES` e inclua o nome em `VALID_LEVELS` nos dois scripts de teste.
 * **Escaping de chaves:** os templates passam por `.format()`, então qualquer chave literal dentro deles deve ser duplicada (`{{ }}`). O único placeholder com chave simples é `{input_code}`.
-* **Serialização segura de atributos:** os templates `medium` e `fine` exigem o helper `_attr(v)` no script instrumentado e proíbem `json.dumps` de DataFrames. Isso evita a falha silenciosa descrita na seção 6, e o `analisar_prov.py --script` verifica essa convenção.
+* **Serialização segura e interface preservada:** os templates `medium` e `fine` exigem os helpers `_attr(v)` e `_df_meta(df)` no script instrumentado e proíbem `json.dumps` de DataFrames, o que evita a falha silenciosa descrita na seção 6. Eles também proíbem alterar nomes, parâmetros e retornos das funções do script (as Entities trafegam por um dicionário global) e criar uma `Activity` extra para a chamada de uma função do próprio script. O `analisar_prov.py --script` verifica a parte da serialização.
 * **Análise dos grafos:** novas verificações podem ser adicionadas na função `analisar()` do `analisar_prov.py`.

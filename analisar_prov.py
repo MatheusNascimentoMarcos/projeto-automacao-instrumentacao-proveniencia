@@ -14,7 +14,7 @@ Exemplos:
   python analisar_prov.py execucoes/ --script script_instrumentado_medium.py
 Dependência opcional: networkx (para comparar isomorfismo entre grafos).
 """
-import argparse, ast, csv, glob, json, os, re, sys
+import argparse, ast, bisect, csv, glob, json, os, re, sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
@@ -39,19 +39,36 @@ def carregar(caminho):
     with open(caminho, encoding='utf-8') as f:
         doc = json.load(f)
     g = {'entity': set(doc.get('entity', {})), 'activity': set(doc.get('activity', {})),
-         'agent': set(doc.get('agent', {})), 'edges': [], 'times': {}}
+         'agent': set(doc.get('agent', {})), 'edges': [], 'times': {}, 'rtimes': {}}
     for a, attrs in doc.get('activity', {}).items():
         g['times'][a] = (_t((attrs or {}).get('prov:startTime')), _t((attrs or {}).get('prov:endTime')))
     for rel, (ks, kd, _, _) in REL.items():
         for rid, r in doc.get(rel, {}).items():
             g['edges'].append((rel, r.get(ks), r.get(kd)))
+            if r.get('prov:time') is not None:
+                g['rtimes'][(rel, r.get(ks), r.get(kd))] = _t(r.get('prov:time'))
     return g
 
 
+def involucros(g):
+    """Atividades cujo intervalo contém o de outra atividade (ex.: chamada de função que envolve suas etapas)."""
+    itens = sorted((ini, fim, a) for a, (ini, fim) in g['times'].items() if ini and fim)
+    inis = [i[0] for i in itens]
+    res = set()
+    for ini, fim, a in itens:
+        for j in range(bisect.bisect_left(inis, ini), bisect.bisect_right(inis, fim)):
+            i2, f2, b = itens[j]
+            if b != a and f2 <= fim and (i2, f2) != (ini, fim):
+                res.add(a); break
+    return res
+
+
 def _t(s):
+    if isinstance(s, dict):  # formato {"$": "...", "type": "xsd:dateTime"}
+        s = s.get('$')
     try:
         return datetime.fromisoformat(s) if s else None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
@@ -100,15 +117,29 @@ def analisar(g, saida_regex):
     for e, acts in geradores.items():
         if len(acts) > 1:
             viol['unicidade'].append(f'{e} gerada por {len(acts)} atividades')
-    # 3.3 precedência temporal: fim(gera E) <= início(usa E)
+    # 3.3 precedência temporal. Com 'time' nas relações: tempo(gera E) <= tempo(usa E).
+    # Sem 'time': só há violação certa se quem usa termina antes de quem gera começar.
+    avisos = []
+    sobrepostos = []
     for rel, a2, e in g['edges']:
         if rel != 'used':
             continue
-        ini2 = g['times'].get(a2, (None, None))[0]
+        tu = g['rtimes'].get(('used', a2, e))
         for a1 in geradores.get(e, []):
-            fim1 = g['times'].get(a1, (None, None))[1]
-            if fim1 and ini2 and fim1 > ini2:
-                viol['precedencia'].append(f'{a1} termina depois de {a2} usar {e}')
+            tg = g['rtimes'].get(('wasGeneratedBy', e, a1))
+            if tg and tu:
+                if tg > tu:
+                    viol['precedencia'].append(f'{e} gerada ({tg.isoformat()}) depois de usada por {a2} ({tu.isoformat()})')
+                continue
+            ini1, fim1 = g['times'].get(a1, (None, None))
+            ini2, fim2 = g['times'].get(a2, (None, None))
+            if fim2 and ini1 and fim2 < ini1:
+                viol['precedencia'].append(f'{a2} termina antes de {a1} começar (e usa {e})')
+            elif ini2 and fim1 and ini2 < fim1 and a1 != a2:
+                sobrepostos.append(f'{_c(a1)}/{_c(a2)}')
+    if sobrepostos:
+        avisos.append(f'{len(sobrepostos)} par(es) produtor/consumidor com intervalos sobrepostos '
+                      f'(ex.: {", ".join(sobrepostos[:3])}); a ordem exata não é verificável sem `time` nas relações')
     for a, (ini, fim) in g['times'].items():
         if ini and fim and fim < ini:
             viol['precedencia'].append(f'{a}: fim < início')
@@ -117,13 +148,18 @@ def analisar(g, saida_regex):
     # sinais de truncamento (heurísticos)
     gerou = {a for acts in geradores.values() for a in acts}
     sinais = []
-    sem_geracao = sorted(g['activity'] - gerou)
+    envolve = involucros(g)
+    if envolve:
+        avisos.append(f'{len(envolve)} atividade(s) invólucro (contêm outras): ' + ', '.join(_c(x) for x in sorted(envolve)[:6]))
+    sem_geracao = sorted((g['activity'] - gerou) - envolve)
     if sem_geracao:
         sinais.append('atividade(s) sem entidade gerada: ' + ', '.join(_c(x) for x in sem_geracao))
     saidas = [e for e in g['entity'] if re.search(saida_regex, e, re.I) and e in geradores]
     if not saidas:
         sinais.append(f'nenhuma entidade de saída gerada (regex "{saida_regex}")')
     r['sinais'] = sinais
+    r['avisos'] = avisos
+    r['arestas_dados'] = r['arestas'] - r['wasAssociatedWith']
     r['sem_origem'] = sorted(g['entity'] - set(geradores))
     return r
 
@@ -185,6 +221,7 @@ def lint_script(caminho):
     funcs = {n.name for n in ast.walk(arvore) if isinstance(n, ast.FunctionDef)}
     problemas = 0
     print('  helper _attr definido:', 'sim' if '_attr' in funcs else 'NÃO')
+    print('  helper _df_meta definido:', 'sim' if '_df_meta' in funcs else 'não (só necessário se o script usa DataFrame)')
     problemas += '_attr' not in funcs
     for n in ast.walk(arvore):  # json.dumps sem default=str
         if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'dumps'
@@ -202,6 +239,8 @@ def lint_script(caminho):
                     if not ok:
                         print(f'  [ALERTA] linha {v.lineno}: atributo de Entity fora de _attr(...)')
                         problemas += 1
+            elif isinstance(attrs, ast.Call) and isinstance(attrs.func, ast.Name) and attrs.func.id == '_df_meta':
+                pass  # metadados de DataFrame via helper
             elif attrs is not None:
                 print(f'  [ALERTA] linha {n.lineno}: atributos de Entity não literais (não verificável)')
     for fn in [n for n in ast.walk(arvore) if isinstance(n, ast.FunctionDef)]:  # try/except que engole
@@ -259,9 +298,9 @@ def main():
         print(f'[AVISO] baseline "{a.baseline}" não está entre os arquivos; usando {os.path.basename(base)}')
 
     print('=== RESUMO ===')
-    cab = ['arquivo', 'nível', 'E', 'A', 'Ag', 'nós', 'used', 'wGB', 'wDF', 'wAW', 'wIB', 'arestas', 'invariantes', 'truncado?']
+    cab = ['arquivo', 'nível', 'E', 'A', 'Ag', 'nós', 'used', 'wGB', 'wDF', 'wAW', 'wIB', 'arestas', 'arest. s/ wAW', 'invariantes', 'truncado?']
     linhas = [[os.path.basename(f), nivel_de(f), r['E'], r['A'], r['Ag'], r['nos'], r['used'], r['wasGeneratedBy'],
-               r['wasDerivedFrom'], r['wasAssociatedWith'], r['wasInformedBy'], r['arestas'], estado(r),
+               r['wasDerivedFrom'], r['wasAssociatedWith'], r['wasInformedBy'], r['arestas'], r['arestas_dados'], estado(r),
                'SUSPEITO' if r['sinais'] else 'não'] for f, (g, r) in dados.items()]
     print(tabela(linhas, cab))
     if a.csv:
@@ -287,27 +326,27 @@ def main():
         listar('entidades só aqui', sorted(g['entity'] - gb['entity']))
         listar('entidades só no baseline', sorted(gb['entity'] - g['entity']))
 
-    print('\n=== ALERTAS ===')
+    print('\n=== ALERTAS E AVISOS ===')
     houve = False
     for f, (g, r) in dados.items():
         msgs = [f'violação de {k}: {"; ".join(v[:3])}' + (f' (+{len(v) - 3})' if len(v) > 3 else '')
-                for k, v in r['violacoes'].items()] + [f'suspeita de truncamento: {s}' for s in r['sinais']]
+                for k, v in r['violacoes'].items()] + [f'suspeita de truncamento: {s}' for s in r['sinais']] + [f'aviso: {a}' for a in r['avisos']]
         if msgs:
             houve = True
             print(f'- {os.path.basename(f)}')
             for m in msgs:
                 print('    ' + m)
     if not houve:
-        print('nenhum alerta.')
+        print('nenhum alerta ou aviso.')
 
     por_nivel = defaultdict(list)
     for f, (g, r) in dados.items():
         por_nivel[nivel_de(f)].append((f, g, r))
     print('\n=== POR NÍVEL (variabilidade entre execuções) ===')
-    cab2 = ['nível', 'execuções', 'nós (mín/méd/máx)', 'arestas (mín/méd/máx)', 'com violação', 'suspeitas', 'classes estruturais']
+    cab2 = ['nível', 'execuções', 'nós (mín/méd/máx)', 'arestas (mín/méd/máx)', 'arest. s/ wAW (mín/méd/máx)', 'com violação', 'suspeitas', 'classes estruturais']
     ln = []
     for niv, runs in por_nivel.items():
-        ns = [r['nos'] for _, _, r in runs]; ar = [r['arestas'] for _, _, r in runs]
+        ns = [r['nos'] for _, _, r in runs]; ar = [r['arestas'] for _, _, r in runs]; ad = [r['arestas_dados'] for _, _, r in runs]
         classes = '-'
         if nx is not None:
             reps = []
@@ -316,7 +355,7 @@ def main():
                     reps.append(g)
             classes = len(reps)
         ln.append([niv, len(runs), f'{min(ns)}/{sum(ns) / len(ns):.1f}/{max(ns)}',
-                   f'{min(ar)}/{sum(ar) / len(ar):.1f}/{max(ar)}',
+                   f'{min(ar)}/{sum(ar) / len(ar):.1f}/{max(ar)}', f'{min(ad)}/{sum(ad) / len(ad):.1f}/{max(ad)}',
                    sum(1 for _, _, r in runs if r['violacoes']), sum(1 for _, _, r in runs if r['sinais']), classes])
     print(tabela(ln, cab2))
     print('(classes estruturais = grupos de grafos isomorfos; >1 em um mesmo nível indica variação entre execuções)')

@@ -11,7 +11,7 @@ Você é um engenheiro de software especialista em proveniência de dados (W3C-P
    - Variáveis de dados estruturados (DataFrames, listas/dicionários principais) e resultados intermediários que servem de entrada para mais de uma etapa ou para a saída final.
    - **Versionamento de Mutações:** Se uma variável relevante for reatribuída ou modificada in-place (ex.: `df = df.dropna()`), crie uma NOVA `Entity` com sufixo de versão (`ex:df_v1`, `ex:df_v2`) para preservar a imutabilidade.
 2. **Activity (O que capturar):**
-   - Cada etapa lógica de transformação (leitura, limpeza, filtragem, agregação, modelagem, escrita) e cada chamada de função definida pelo usuário.
+   - Cada etapa lógica de transformação (leitura, limpeza, filtragem, agregação, modelagem, escrita). **Não crie uma `Activity` extra para a chamada de uma função definida no próprio script** (isso duplicaria as Activities e Entities internas e sobreporia intervalos de tempo): instrumente as etapas dentro da função.
    - Para scripts curtos sem I/O de arquivos, capture as transformações de variáveis principais como `Activity`.
 3. **Agent:**
    - Associe todas as `Activity` ao agente do script (`a_script = d.agent('ex:script_executor')`).
@@ -29,10 +29,11 @@ Você é um engenheiro de software especialista em proveniência de dados (W3C-P
 ## Regras Técnicas e de Saída
 - Imports obrigatórios: `import prov.model as prov`, `import json`, `from datetime import datetime, timezone`.
 - Namespace padrão: `d.add_namespace('ex', 'http://example.org/')`.
-- **Serialização segura de atributos (CRÍTICO):** inclua no topo do script o helper `_attr(v)` (definido no exemplo abaixo) e passe TODO valor de atributo de `d.entity(...)` por ele (`{{'prov:value': _attr(valor)}}`).
+- **Serialização segura de atributos (CRÍTICO):** inclua no topo do script os helpers `_attr(v)` e `_df_meta(df)` (definidos no exemplo abaixo, copie-os exatamente) e passe TODO valor de atributo de `d.entity(...)` por `_attr` (`{{'prov:value': _attr(valor)}}`).
   - **NUNCA** passe `pandas.DataFrame`, `Series`, `ndarray` ou objetos arbitrários para `json.dumps(...)`: isso lança `TypeError`.
-  - Para `DataFrame`, registre apenas metadados leves: `{{'ex:shape': str(df.shape), 'ex:columns': str(list(df.columns))}}`. Nunca registre o conteúdo das linhas.
+  - Para `DataFrame`, use SEMPRE `d.entity(id, _df_meta(df))`: o helper grava `ex:shape` e `ex:columns` como atributos separados da Entity. **NUNCA** coloque esse dicionário dentro de `prov:value` nem passe o DataFrame para `_attr`. Nunca registre o conteúdo das linhas.
 - **A instrumentação NUNCA pode lançar exceção.** Se o código de captura ficar dentro de um bloco `try/except` do script original, uma falha de serialização será engolida pelo `except` original, a função retornará antes do fim e o grafo ficará truncado sem nenhum aviso. Por isso, atributos devem ser sempre strings seguras.
+- **Preserve a interface do código original (CRÍTICO):** NÃO altere nomes, parâmetros, ordem dos parâmetros nem valores de retorno das funções do script (por exemplo, não transforme `return df` em `return df, e_df` e não adicione parâmetros para passar Entities). Para propagar Entities entre funções, use um dicionário global declarado no topo (ex.: `_prov_state = {{}}`, gravando `_prov_state['e_df'] = e_df`) e leia-o dentro da função que precisa dele.
 - Não altere a semântica nem interrompa a execução do código original.
 - Salve EXATAMENTE em `'provenance_w3c.json'` com `format='json'`.
 - Se houver lógica Python executável, o script DEVE gerar proveniência válida.
@@ -64,6 +65,12 @@ def _attr(v):  # string segura para atributos PROV; nunca levanta exceção
         return str(v)
     except Exception:
         return '<' + type(v).__name__ + '>'
+
+def _df_meta(df):  # metadados leves de um DataFrame, como atributos separados; nunca levanta exceção
+    try:
+        return {{'ex:shape': str(df.shape), 'ex:columns': str(list(df.columns))}}
+    except Exception:
+        return {{'prov:value': _attr(df)}}
 
 # Parâmetros e Dados Iniciais
 t_start = datetime.now(timezone.utc)

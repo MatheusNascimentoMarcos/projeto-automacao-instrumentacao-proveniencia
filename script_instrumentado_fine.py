@@ -6,17 +6,27 @@ import prov.model as prov
 import json
 from datetime import datetime, timezone
 
-# Inicialização Global da Proveniência (W3C-PROV)
+# Configuração PROV
 d = prov.ProvDocument()
 d.add_namespace('ex', 'http://example.org/')
 a_script = d.agent('ex:script_executor')
 _step = 0
+ent_map = {}
 
-def extrair_dados(caminho_arquivo, e_caminho_arquivo):
-    """
-    Carrega os dados do arquivo CSV inicial.
-    """
-    global _step, d, a_script
+def _attr(v):
+    try:
+        if isinstance(v, pd.DataFrame):
+            return json.dumps({'ex:shape': str(v.shape), 'ex:columns': str(list(v.columns))})
+        if isinstance(v, (list, dict, tuple, set)):
+            return json.dumps(v, default=str)
+        return str(v)
+    except Exception:
+        return '<' + type(v).__name__ + '>'
+
+def extrair_dados(caminho_arquivo):
+    global _step, d, a_script, ent_map
+    e_caminho = ent_map.get('arg_caminho_arquivo')
+    
     print(f"Iniciando a leitura do arquivo: {caminho_arquivo}")
     try:
         _step += 1
@@ -24,35 +34,59 @@ def extrair_dados(caminho_arquivo, e_caminho_arquivo):
         df = pd.read_csv(caminho_arquivo, encoding="utf-8", delimiter=";")
         t_end = datetime.now(timezone.utc)
         
-        act_read = d.activity(f'ex:read_csv_{_step}', startTime=t_start, endTime=t_end)
+        act_read = d.activity(f'ex:pd_read_csv_{_step}', startTime=t_start, endTime=t_end)
         d.wasAssociatedWith(act_read, a_script)
-        d.used(act_read, e_caminho_arquivo)
-        
-        e_df = d.entity(f'ex:df_v{_step}', {'prov:type': 'DataFrame', 'shape': str(df.shape)})
+        if e_caminho:
+            d.used(act_read, e_caminho)
+            
+        e_df = d.entity(f'ex:df_local_v{_step}', {'prov:value': _attr(df)})
         d.wasGeneratedBy(e_df, act_read)
-        d.wasDerivedFrom(e_df, e_caminho_arquivo)
-
+        if e_caminho:
+            d.wasDerivedFrom(e_df, e_caminho)
+            
+        ent_map['ret_extrair_dados'] = e_df
         print(f"Número de tuplas/atributos inicial: {df.shape}")
-        return df, e_df
-    
+        return df
+        
     except FileNotFoundError as e:
+        _step += 1
+        t_start = datetime.now(timezone.utc)
+        t_end = datetime.now(timezone.utc)
+        act_err = d.activity(f'ex:except_filenotfound_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_err, a_script)
+        
         print(f"Erro: O arquivo '{caminho_arquivo}' não foi encontrado.")
         print("Por favor, coloque o arquivo no mesmo diretório do script.")
-        return None, None
+        ent_map['ret_extrair_dados'] = None
+        return None
+        
     except Exception as e:
+        _step += 1
+        t_start = datetime.now(timezone.utc)
+        t_end = datetime.now(timezone.utc)
+        act_err = d.activity(f'ex:except_generic_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_err, a_script)
+        
         print(f"Ocorreu um erro inesperado ao ler o arquivo: {e}")
-        return None, None
+        ent_map['ret_extrair_dados'] = None
+        return None
 
-def transformar_dados(df, e_df):
-    """
-    Aplica as regras de limpeza e transformação no DataFrame.
-    """
-    global _step, d, a_script
+def transformar_dados(df):
+    global _step, d, a_script, ent_map
+    e_df = ent_map.get('arg_df_transformar')
+
     if df is None:
-        return None, e_df
+        _step += 1
+        t_start = datetime.now(timezone.utc)
+        t_end = datetime.now(timezone.utc)
+        act_if = d.activity(f'ex:if_df_none_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_if, a_script)
+        if e_df:
+            d.used(act_if, e_df)
+        ent_map['ret_transformar_dados'] = None
+        return None
 
     print("Iniciando transformações...")
-    e_df_curr = e_df
 
     # 1. Corrigir coluna 'UF' com base no 'Município'
     print("Corrigindo 'UF' com base no 'Município'...")
@@ -62,24 +96,30 @@ def transformar_dados(df, e_df):
         "Rio de Janeiro": "RJ",
         "Fortaleza": "CE",
     }
+    t_end = datetime.now(timezone.utc)
+    
+    act_dict = d.activity(f'ex:assign_correcoes_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_dict, a_script)
+    e_correcoes = d.entity(f'ex:correcoes_v{_step}', {'prov:value': _attr(correcoes_estado)})
+    d.wasGeneratedBy(e_correcoes, act_dict)
+    
+    _step += 1
+    t_start = datetime.now(timezone.utc)
     df['UF'] = df['Município'].map(correcoes_estado).fillna(df['UF'])
     t_end = datetime.now(timezone.utc)
-
-    act_t1 = d.activity(f'ex:transform_uf_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_t1, a_script)
     
-    e_correcoes = d.entity(f'ex:correcoes_estado_v{_step}', {'prov:value': json.dumps(correcoes_estado)})
-    d.wasGeneratedBy(e_correcoes, act_t1)
+    act_map = d.activity(f'ex:map_fillna_uf_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_map, a_script)
+    if e_df:
+        d.used(act_map, e_df)
+    d.used(act_map, e_correcoes)
     
-    d.used(act_t1, e_df_curr)
-    d.used(act_t1, e_correcoes)
-
-    e_df_next = d.entity(f'ex:df_v{_step}', {'prov:type': 'DataFrame', 'shape': str(df.shape)})
-    d.wasGeneratedBy(e_df_next, act_t1)
-    d.wasDerivedFrom(e_df_next, e_df_curr)
-    d.wasDerivedFrom(e_df_next, e_correcoes)
-    
-    e_df_curr = e_df_next
+    e_df_v2 = d.entity(f'ex:df_local_v{_step}', {'prov:value': _attr(df)})
+    d.wasGeneratedBy(e_df_v2, act_map)
+    if e_df:
+        d.wasDerivedFrom(e_df_v2, e_df)
+    d.wasDerivedFrom(e_df_v2, e_correcoes)
+    e_df = e_df_v2
 
     # 2. Recalcular 'Valor total pago'
     print("Recalculando 'Valor total pago'...")
@@ -87,16 +127,15 @@ def transformar_dados(df, e_df):
     t_start = datetime.now(timezone.utc)
     df['Valor total pago'] = (df['Preço unitário'] * df['Quantidade comprada']) + df['Taxa de entrega']
     t_end = datetime.now(timezone.utc)
-
-    act_t2 = d.activity(f'ex:calc_total_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_t2, a_script)
-    d.used(act_t2, e_df_curr)
-
-    e_df_next = d.entity(f'ex:df_v{_step}', {'prov:type': 'DataFrame', 'shape': str(df.shape)})
-    d.wasGeneratedBy(e_df_next, act_t2)
-    d.wasDerivedFrom(e_df_next, e_df_curr)
     
-    e_df_curr = e_df_next
+    act_recalc = d.activity(f'ex:recalc_valor_total_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_recalc, a_script)
+    d.used(act_recalc, e_df)
+    
+    e_df_v3 = d.entity(f'ex:df_local_v{_step}', {'prov:value': _attr(df)})
+    d.wasGeneratedBy(e_df_v3, act_recalc)
+    d.wasDerivedFrom(e_df_v3, e_df)
+    e_df = e_df_v3
 
     # 3. Remover linhas com 'CPF do cliente' nulo ou vazio
     print("Removendo registros com 'CPF do cliente' nulo ou vazio...")
@@ -104,16 +143,16 @@ def transformar_dados(df, e_df):
     t_start = datetime.now(timezone.utc)
     df = df[df["CPF do cliente"].notna() & (df["CPF do cliente"] != "")]
     t_end = datetime.now(timezone.utc)
-
-    act_t3 = d.activity(f'ex:filter_cpf_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_t3, a_script)
-    d.used(act_t3, e_df_curr)
-
-    e_df_next = d.entity(f'ex:df_v{_step}', {'prov:type': 'DataFrame', 'shape': str(df.shape)})
-    d.wasGeneratedBy(e_df_next, act_t3)
-    d.wasDerivedFrom(e_df_next, e_df_curr)
     
-    e_df_curr = e_df_next
+    act_filter_cpf = d.activity(f'ex:filter_cpf_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_filter_cpf, a_script)
+    d.used(act_filter_cpf, e_df)
+    
+    e_df_v4 = d.entity(f'ex:df_local_v{_step}', {'prov:value': _attr(df)})
+    d.wasGeneratedBy(e_df_v4, act_filter_cpf)
+    d.wasDerivedFrom(e_df_v4, e_df)
+    e_df = e_df_v4
+    
     print(f"Número de tuplas/atributos após filtro de CPF: {df.shape}")
 
     # 4. Remover linhas com 'Nome do cliente' nulo ou vazio
@@ -122,27 +161,35 @@ def transformar_dados(df, e_df):
     t_start = datetime.now(timezone.utc)
     df = df[df["Nome do cliente"].notna() & (df["Nome do cliente"] != "")]
     t_end = datetime.now(timezone.utc)
-
-    act_t4 = d.activity(f'ex:filter_nome_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_t4, a_script)
-    d.used(act_t4, e_df_curr)
-
-    e_df_next = d.entity(f'ex:df_v{_step}', {'prov:type': 'DataFrame', 'shape': str(df.shape)})
-    d.wasGeneratedBy(e_df_next, act_t4)
-    d.wasDerivedFrom(e_df_next, e_df_curr)
     
-    e_df_curr = e_df_next
+    act_filter_nome = d.activity(f'ex:filter_nome_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_filter_nome, a_script)
+    d.used(act_filter_nome, e_df)
+    
+    e_df_v5 = d.entity(f'ex:df_local_v{_step}', {'prov:value': _attr(df)})
+    d.wasGeneratedBy(e_df_v5, act_filter_nome)
+    d.wasDerivedFrom(e_df_v5, e_df)
+    e_df = e_df_v5
+    
     print(f"Número final de tuplas/atributos: {df.shape}")
-    
     print("Transformações concluídas.")
-    return df, e_df_curr
+    
+    ent_map['ret_transformar_dados'] = e_df
+    return df
 
-def carregar_dados(df, e_df, caminho_saida, e_caminho_saida):
-    """
-    Salva o DataFrame tratado em um novo arquivo CSV.
-    """
-    global _step, d, a_script
+def carregar_dados(df, caminho_saida):
+    global _step, d, a_script, ent_map
+    e_df = ent_map.get('arg_df_carregar')
+    e_saida = ent_map.get('arg_caminho_saida')
+
     if df is None:
+        _step += 1
+        t_start = datetime.now(timezone.utc)
+        t_end = datetime.now(timezone.utc)
+        act_if = d.activity(f'ex:if_df_none_carregar_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_if, a_script)
+        if e_df:
+            d.used(act_if, e_df)
         print("Nenhum dado para salvar.")
         return
 
@@ -152,58 +199,101 @@ def carregar_dados(df, e_df, caminho_saida, e_caminho_saida):
         t_start = datetime.now(timezone.utc)
         df.to_csv(caminho_saida, index=False, encoding="utf-8")
         t_end = datetime.now(timezone.utc)
-
-        act_save = d.activity(f'ex:save_csv_{_step}', startTime=t_start, endTime=t_end)
-        d.wasAssociatedWith(act_save, a_script)
-        d.used(act_save, e_df)
-        d.used(act_save, e_caminho_saida)
-
-        e_file_out = d.entity(f'ex:arquivo_gerado_{_step}', {'prov:type': 'File', 'path': caminho_saida})
-        d.wasGeneratedBy(e_file_out, act_save)
-        d.wasDerivedFrom(e_file_out, e_df)
-
+        
+        act_to_csv = d.activity(f'ex:to_csv_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_to_csv, a_script)
+        if e_df:
+            d.used(act_to_csv, e_df)
+        if e_saida:
+            d.used(act_to_csv, e_saida)
+            
+        e_file_out = d.entity(f'ex:csv_salvo_{_step}', {'prov:value': _attr(caminho_saida)})
+        d.wasGeneratedBy(e_file_out, act_to_csv)
+        if e_df:
+            d.wasDerivedFrom(e_file_out, e_df)
+            
         print(f"✅ Novo arquivo salvo com sucesso como {caminho_saida}")
         
     except Exception as e:
+        _step += 1
+        t_start = datetime.now(timezone.utc)
+        t_end = datetime.now(timezone.utc)
+        act_err = d.activity(f'ex:except_to_csv_{_step}', startTime=t_start, endTime=t_end)
+        d.wasAssociatedWith(act_err, a_script)
+        if e_df:
+            d.used(act_err, e_df)
         print(f"Ocorreu um erro ao salvar o arquivo: {e}")
 
 def main():
-    """
-    Orquestra o processo de ETL.
-    """
-    global _step, d, a_script
+    global _step, d, a_script, ent_map
     
-    # Inicialização de Variáveis de Caminho
     _step += 1
     t_start = datetime.now(timezone.utc)
     arquivo_entrada = 'clientes_compras_grupo_1.csv'
     t_end = datetime.now(timezone.utc)
     
-    act_init_in = d.activity(f'ex:init_arquivo_entrada_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_init_in, a_script)
-    e_arq_in = d.entity(f'ex:arquivo_entrada_v{_step}', {'prov:value': arquivo_entrada})
-    d.wasGeneratedBy(e_arq_in, act_init_in)
-
+    act_assign1 = d.activity(f'ex:assign_arq_entrada_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_assign1, a_script)
+    e_arq_entrada = d.entity(f'ex:arq_entrada_v{_step}', {'prov:value': _attr(arquivo_entrada)})
+    d.wasGeneratedBy(e_arq_entrada, act_assign1)
+    
     _step += 1
     t_start = datetime.now(timezone.utc)
     arquivo_saida = 'cliente_compras_grupo_1_tratado.csv'
     t_end = datetime.now(timezone.utc)
     
-    act_init_out = d.activity(f'ex:init_arquivo_saida_{_step}', startTime=t_start, endTime=t_end)
-    d.wasAssociatedWith(act_init_out, a_script)
-    e_arq_out = d.entity(f'ex:arquivo_saida_v{_step}', {'prov:value': arquivo_saida})
-    d.wasGeneratedBy(e_arq_out, act_init_out)
+    act_assign2 = d.activity(f'ex:assign_arq_saida_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_assign2, a_script)
+    e_arq_saida = d.entity(f'ex:arq_saida_v{_step}', {'prov:value': _attr(arquivo_saida)})
+    d.wasGeneratedBy(e_arq_saida, act_assign2)
 
     # Extração
-    df, e_df = extrair_dados(arquivo_entrada, e_arq_in)
+    _step += 1
+    t_start = datetime.now(timezone.utc)
+    ent_map['arg_caminho_arquivo'] = e_arq_entrada
+    df = extrair_dados(arquivo_entrada)
+    t_end = datetime.now(timezone.utc)
+    
+    act_call_extrair = d.activity(f'ex:call_extrair_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_call_extrair, a_script)
+    d.used(act_call_extrair, e_arq_entrada)
+    
+    e_df_main = d.entity(f'ex:df_main_v{_step}', {'prov:value': _attr(df)})
+    d.wasGeneratedBy(e_df_main, act_call_extrair)
+    if ent_map.get('ret_extrair_dados'):
+        d.wasDerivedFrom(e_df_main, ent_map['ret_extrair_dados'])
+        d.used(act_call_extrair, ent_map['ret_extrair_dados'])
     
     # Transformação
-    df_tratado, e_df_tratado = transformar_dados(df, e_df)
+    _step += 1
+    t_start = datetime.now(timezone.utc)
+    ent_map['arg_df_transformar'] = e_df_main
+    df_tratado = transformar_dados(df)
+    t_end = datetime.now(timezone.utc)
+    
+    act_call_transformar = d.activity(f'ex:call_transformar_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_call_transformar, a_script)
+    d.used(act_call_transformar, e_df_main)
+    
+    e_df_tratado_main = d.entity(f'ex:df_tratado_main_v{_step}', {'prov:value': _attr(df_tratado)})
+    d.wasGeneratedBy(e_df_tratado_main, act_call_transformar)
+    if ent_map.get('ret_transformar_dados'):
+        d.wasDerivedFrom(e_df_tratado_main, ent_map['ret_transformar_dados'])
+        d.used(act_call_transformar, ent_map['ret_transformar_dados'])
     
     # Carga
-    carregar_dados(df_tratado, e_df_tratado, arquivo_saida, e_arq_out)
-
-    # Serialização da Proveniência
+    _step += 1
+    t_start = datetime.now(timezone.utc)
+    ent_map['arg_df_carregar'] = e_df_tratado_main
+    ent_map['arg_caminho_saida'] = e_arq_saida
+    carregar_dados(df_tratado, arquivo_saida)
+    t_end = datetime.now(timezone.utc)
+    
+    act_call_carregar = d.activity(f'ex:call_carregar_{_step}', startTime=t_start, endTime=t_end)
+    d.wasAssociatedWith(act_call_carregar, a_script)
+    d.used(act_call_carregar, e_df_tratado_main)
+    d.used(act_call_carregar, e_arq_saida)
+    
     d.serialize('provenance_w3c.json', format='json')
 
 if __name__ == "__main__":
