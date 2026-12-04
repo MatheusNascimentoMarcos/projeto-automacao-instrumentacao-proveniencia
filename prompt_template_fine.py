@@ -28,7 +28,11 @@ Você é um engenheiro de software especialista em proveniência de dados (W3C-P
 ## Regras Técnicas e de Saída
 - Imports obrigatórios: `import prov.model as prov`, `import json`, `from datetime import datetime, timezone`.
 - Namespace padrão: `d.add_namespace('ex', 'http://example.org/')`.
-- Converta listas/dicionários em atributos para string (`str(val)` ou `json.dumps(val)`).
+- **Serialização segura de atributos (CRÍTICO):** inclua no topo do script o helper `_attr(v)` (definido no exemplo abaixo) e passe TODO valor de atributo de `d.entity(...)` por ele (`{{'prov:value': _attr(valor)}}`).
+  - **NUNCA** passe `pandas.DataFrame`, `Series`, `ndarray` ou objetos arbitrários para `json.dumps(...)`: isso lança `TypeError`.
+  - Para `DataFrame`, registre apenas metadados leves: `{{'ex:shape': str(df.shape), 'ex:columns': str(list(df.columns))}}`. Nunca registre o conteúdo das linhas nem crie uma `Entity` por linha.
+- **A instrumentação NUNCA pode lançar exceção.** Se o código de captura ficar dentro de um bloco `try/except` do script original, uma falha de serialização será engolida pelo `except` original, a função retornará antes do fim e o grafo ficará truncado sem nenhum aviso. Por isso, atributos devem ser sempre strings seguras.
+- Não altere a semântica nem interrompa a execução do código original.
 - Salve EXATAMENTE em `'provenance_w3c.json'` com `format='json'`.
 
 ## Exemplo (Few-Shot - Granularidade Fina com Desdobramento de Laço)
@@ -52,6 +56,14 @@ d.add_namespace('ex', 'http://example.org/')
 a_script = d.agent('ex:script_executor')
 _step = 0
 
+def _attr(v):  # string segura para atributos PROV; nunca levanta exceção
+    try:
+        if isinstance(v, (list, dict, tuple, set)):
+            return json.dumps(v, default=str)
+        return str(v)
+    except Exception:
+        return '<' + type(v).__name__ + '>'
+
 # Inicialização de 'valores'
 _step += 1
 t_start = datetime.now(timezone.utc)
@@ -59,7 +71,7 @@ valores = [2, 4, 6]
 t_end = datetime.now(timezone.utc)
 act_init_val = d.activity(f'ex:init_valores_{{_step}}', startTime=t_start, endTime=t_end)
 d.wasAssociatedWith(act_init_val, a_script)
-e_valores = d.entity(f'ex:valores_v{{_step}}', {{'prov:value': json.dumps(valores)}})
+e_valores = d.entity(f'ex:valores_v{{_step}}', {{'prov:value': _attr(valores)}})
 d.wasGeneratedBy(e_valores, act_init_val)
 
 # Inicialização de 'total'
@@ -69,7 +81,7 @@ total = 0
 t_end = datetime.now(timezone.utc)
 act_init_tot = d.activity(f'ex:init_total_{{_step}}', startTime=t_start, endTime=t_end)
 d.wasAssociatedWith(act_init_tot, a_script)
-e_total_curr = d.entity(f'ex:total_v{{_step}}', {{'prov:value': str(total)}})
+e_total_curr = d.entity(f'ex:total_v{{_step}}', {{'prov:value': _attr(total)}})
 d.wasGeneratedBy(e_total_curr, act_init_tot)
 
 # Desdobramento dinâmico do laço (DAG garantido)
@@ -82,13 +94,13 @@ for idx, v in enumerate(valores):
     act_iter = d.activity(f'ex:soma_iter_{{idx}}_{{_step}}', startTime=t_start, endTime=t_end)
     d.wasAssociatedWith(act_iter, a_script)
 
-    e_item = d.entity(f'ex:item_{{idx}}_{{_step}}', {{'prov:value': str(v)}})
+    e_item = d.entity(f'ex:item_{{idx}}_{{_step}}', {{'prov:value': _attr(v)}})
     d.wasDerivedFrom(e_item, e_valores)
 
     d.used(act_iter, e_total_curr)
     d.used(act_iter, e_item)
 
-    e_total_next = d.entity(f'ex:total_v{{_step}}', {{'prov:value': str(total)}})
+    e_total_next = d.entity(f'ex:total_v{{_step}}', {{'prov:value': _attr(total)}})
     d.wasGeneratedBy(e_total_next, act_iter)
     d.wasDerivedFrom(e_total_next, e_total_curr)
     d.wasDerivedFrom(e_total_next, e_item)

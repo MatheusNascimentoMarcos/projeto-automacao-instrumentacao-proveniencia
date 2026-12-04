@@ -4,10 +4,11 @@ Este projeto demonstra um *wrapper* de IA (Gemini) que instrumenta automaticamen
 
 O sistema é executado dentro de contêineres Docker para garantir um ambiente limpo, portátil e que resolva problemas de dependência (como os encontrados com o `DfAnalyzer`).
 
-O fluxo de trabalho consiste em duas etapas principais:
+O fluxo de trabalho consiste em três etapas principais:
 
 1. **Geração:** o `instrument_workflow.py` usa a IA para ler um script (`meu_script.py`) e um dos **quatro templates de prompt** (`prompt_template_*.py`), escolhido pela granularidade desejada, e gerar um novo script (`script_instrumentado_prov.py`) que contém o código de proveniência.
 2. **Execução e Depuração:** o `script_instrumentado_prov.py` é executado e gera o arquivo `provenance_w3c.json`, com o grafo de proveniência da execução para análise.
+3. **Análise:** o `analisar_prov.py` lê os grafos gerados, conta nós e arestas, verifica as invariantes W3C-PROV, detecta grafos truncados e compara níveis e execuções (seção 6).
 
 ---
 
@@ -24,8 +25,9 @@ O fluxo de trabalho consiste em duas etapas principais:
 | `teste_cenario_real.py` | Valida o seu script de produção com mutações via AST. Aceita `--level`. |
 | `mutator_engine_advanced.py` | Motor de mutações (AST). |
 | `check_models.py` | Lista os modelos do Gemini disponíveis para a sua chave. |
+| `analisar_prov.py` | Analisa os `provenance_*.json`: contagens, invariantes 3.1 a 3.4, suspeita de truncamento, comparação entre níveis e execuções, e checagem estática do script instrumentado. Não usa a API do Gemini. |
 
-Os quatro `prompt_template_*.py` precisam estar **na mesma pasta** do `instrument_workflow.py`.
+Os quatro `prompt_template_*.py` precisam estar **na mesma pasta** do `instrument_workflow.py`. O `analisar_prov.py` é independente deles: só lê arquivos JSON.
 
 ---
 
@@ -149,6 +151,104 @@ docker run -it --rm -v "${PWD}:/app" ia-prov-wrapper python3 script_instrumentad
 Rename-Item provenance_w3c.json provenance_fine.json
 ```
 
+Mantenha o nome do nível no nome do JSON (`provenance_coarse.json`, `provenance_fine.json`): o `analisar_prov.py` usa esse nome para agrupar as execuções por nível. Como a LLM não é determinística, repita cada nível algumas vezes (por exemplo, `provenance_medium_1.json`, `provenance_medium_2.json`, `provenance_medium_3.json`) e analise todos juntos, como descrito na seção 6.
+
+---
+
+## 6. Análise e Comparação dos Grafos (`analisar_prov.py`)
+
+### Para que serve
+
+O `analisar_prov.py` lê os grafos `provenance_*.json` que você já gerou e responde, sem chamar o Gemini nem o Docker, a quatro perguntas:
+
+1. **Quanto foi capturado?** Conta entidades, atividades, agentes e cada tipo de relação (`used`, `wasGeneratedBy`, `wasDerivedFrom`, `wasAssociatedWith`) e compara esses números entre níveis ou execuções.
+2. **O grafo respeita as invariantes?** Verifica as quatro invariantes da seção 2: Tipagem (3.1), Aciclicidade (3.2), Consistência Temporal (3.3) e Unicidade de Origem Primária (3.4).
+3. **O grafo está truncado?** A instrumentação pode falhar sem derrubar o script. Se o código de captura estiver dentro de um `try/except Exception` do script original, a exceção é engolida, a função retorna cedo e o grafo é salvo **parcial, mas válido**. Foi o que ocorreu com o `ETL.py` nos níveis `medium` e `fine` (o grafo parou logo depois da leitura do CSV). Um grafo truncado **passa nas invariantes**, por isso há um sinal próprio de suspeita.
+4. **Quanto o resultado varia entre execuções?** Como a LLM não é determinística, uma única execução por nível não separa "este nível captura menos" de "esta geração deu errado". O script agrupa as execuções por nível e mostra a variação.
+
+**Quando usar:** depois de gerar e executar cada script instrumentado, antes de comparar níveis de granularidade e antes de usar um grafo como referência nos testes metamórficos.
+
+**O que ele não faz:** não executa nada e não valida as Relações Metamórficas. Um grafo que passa nas invariantes e não parece truncado também **não é necessariamente completo**: o script só detecta sinais.
+
+### Como usar
+
+O script usa apenas a biblioteca padrão do Python 3. O `networkx` é opcional e habilita a comparação por isomorfismo (`pip install networkx`).
+
+Para analisar uma pasta com vários grafos, no seu terminal:
+
+```powershell
+python analisar_prov.py execucoes\
+```
+
+Outros exemplos:
+
+```powershell
+# arquivos específicos, com um grafo de referência e resumo em CSV
+python analisar_prov.py provenance_coarse.json provenance_medium_1.json provenance_fine.json --baseline provenance_coarse.json --csv resumo.csv
+
+# analisa os grafos e também verifica o script instrumentado
+python analisar_prov.py execucoes\ --script script_instrumentado_medium.py
+
+# pelo contêiner (usa o networkx da imagem, se estiver instalado)
+docker run --rm -v "${PWD}:/app" ia-prov-wrapper python3 analisar_prov.py execucoes/
+```
+
+O nome de cada arquivo deve conter o nível (`coarse`, `medium`, `fine` ou `metamorphic`); caso contrário, ele é agrupado como `outro`.
+
+| Argumento | Função |
+| :--- | :--- |
+| `entradas` | Um ou mais `.json`, pastas ou padrões (`*.json`). |
+| `--baseline ARQ` | Grafo de referência para a seção de diferenças. Padrão: o primeiro arquivo. |
+| `--saida-regex REGEX` | Padrão do nome da entidade de saída esperada. Padrão: `saida\|output\|tratado\|final`. |
+| `--csv ARQ` | Grava o resumo em CSV (separador `;`, abre direto no Excel). |
+| `--script ARQ` | Faz a checagem estática do script instrumentado (veja abaixo). |
+
+### Fluxo recomendado
+
+1. Gere e execute o script de cada nível (seção 5) e guarde o JSON com o nível no nome. Repita cada nível de 3 a 5 vezes.
+2. Rode o `analisar_prov.py` na pasta com os JSONs.
+3. Se algum grafo aparecer como `SUSPEITO`, procure no `stdout` da execução do script instrumentado a mensagem `Ocorreu um erro inesperado...` e rode o `--script`.
+4. Compare níveis apenas com grafos completos. Compare execuções dentro do **mesmo nível**, usando as classes estruturais.
+
+### Lendo o relatório
+
+Exemplo real, com o `ETL.py` (1ª e 2ª execuções do `medium` com o template antigo, 3ª com o novo):
+
+```text
+arquivo                      nível   E  A  Ag  nós  used  wGB  wDF  wAW  wIB  arestas  invariantes  truncado?
+---------------------------  ------  -  -  --  ---  ----  ---  ---  ---  ---  -------  -----------  ---------
+ETL_provenance_coarse.json   coarse  4  3  1   8    3     3    3    3    0    12       OK           não
+ETL_provenance_medium.json   medium  1  1  1   3    1     0    0    1    0    2        OK           SUSPEITO
+ETL_provenance_medium2.json  medium  7  5  1   13   6     5    4    5    0    20       OK           não
+ETL_provenance_medium3.json  medium  9  7  1   17   8     8    6    7    0    29       OK           não
+ETL_provenance_fine.json     fine    2  3  1   6    1     2    0    3    0    6        OK           SUSPEITO
+```
+
+| Seção | O que mostra |
+| :--- | :--- |
+| **RESUMO** | Uma linha por grafo: contagens (E = entidades, A = atividades, Ag = agentes; `wGB` = `wasGeneratedBy`, `wDF` = `wasDerivedFrom`, `wAW` = `wasAssociatedWith`, `wIB` = `wasInformedBy`), estado das invariantes (`OK` ou `FALHA(tipagem, aciclicidade, unicidade, precedencia)`) e se há suspeita de truncamento. |
+| **DIFERENÇAS** | Em relação ao baseline: variação de nós e arestas, atividades e entidades que existem só de um lado e, com `networkx`, se os grafos são isomorfos (só tipos e relações contam, não os nomes). |
+| **ALERTAS** | Detalhe das violações e dos sinais de truncamento de cada grafo. |
+| **POR NÍVEL** | Mínimo, média e máximo de nós e arestas por nível e o número de **classes estruturais** (grupos de grafos isomorfos). Mais de uma classe no mesmo nível indica variação entre execuções. |
+
+**Suspeita de truncamento** significa uma destas situações: (a) há atividade que não gerou nenhuma entidade; (b) nenhuma entidade com nome compatível com `--saida-regex` foi gerada.
+
+**Código de saída:** o script retorna `1` se algum grafo violar uma invariante (útil para automatizar) e `0` caso contrário. A suspeita de truncamento não altera o código de saída.
+
+### Checagem estática do script instrumentado (`--script`)
+
+Lê o código sem executá-lo e aponta problemas que costumam causar grafos truncados:
+
+* `[ALERTA]`: o helper `_attr` não está definido; há `json.dumps(...)` sem `default=str`; algum atributo de `d.entity(...)` não passa por `_attr(...)`; ou não há `serialize`.
+* `[INFO]`: há chamadas `prov` dentro de um `try/except Exception` do script original. Não é um erro, mas uma exceção da instrumentação ali seria engolida e truncaria o grafo sem aviso. O `analisar_prov.py` ajuda a detectar essa situação depois da execução.
+
+### Limitações
+
+* Os sinais de truncamento são **heurísticos** e podem dar falso negativo. No exemplo acima, o `fine` só foi apanhado pelo sinal (a), porque `arquivo_saida_v2` tem "saida" no nome e uma origem. Ajuste `--saida-regex` ao padrão de nomes do seu script.
+* A precedência temporal (3.3) usa `startTime` e `endTime` das atividades, não o atributo `time` das arestas.
+* O script lê o JSON gerado pela biblioteca `prov`; relações que ela não emite não são contadas.
+* As relações metamórficas continuam sendo validadas pelos scripts de teste da próxima parte, e não por este.
+
 ---
 
 # 🧪 Validação Metamórfica de Instrumentação de Proveniência (Fase 2)
@@ -263,7 +363,7 @@ O template `metamorphic` foi desenhado para o pipeline de validação metamórfi
 | **RM5** | Inversão de etapas independentes e precedência temporal (Inv. 3.3) | Não coberta: a permutação muda a ordem, mas os timestamps não são verificados |
 | **RM6** | Laço vs. versão desdobrada (Inv. 3.2 e 3.4) | Não coberta: o teste loop vs. comprehension é outra relação |
 
-As comparações atuais usam **contagem de Activities e Entities**. Contagens iguais são necessárias para o isomorfismo, mas não suficientes. Verificações mais fortes,como as quatro invariantes dfinidas no documento de estabelecimento das RM's bem como as RM's 7 e 8 são o próximo passo natural.
+As comparações atuais usam **contagem de Activities e Entities**. Contagens iguais são necessárias para o isomorfismo, mas não suficientes. O `analisar_prov.py` (seção 6) já verifica as quatro invariantes (3.1 a 3.4) e o isomorfismo entre grafos salvos, mas ainda **não está integrado** a estes scripts de teste, que continuam comparando apenas contagens. Integrá-lo, e cobrir as RMs 7 e 8 definidas no documento de especificação das RMs, é o próximo passo natural.
 
 ---
 
@@ -323,3 +423,5 @@ Todos os templates salvam o grafo em `provenance_w3c.json`. Um `provenance.json`
 * **Modelo do Gemini:** o nome do modelo está fixo em `instrument_workflow.py` (`models/gemini-pro-latest`). Use `python check_models.py` para listar os disponíveis.
 * **Novos níveis:** para criar uma nova granularidade, adicione o template em um novo arquivo, importe-o no `instrument_workflow.py`, registre-o no dicionário `TEMPLATES` e inclua o nome em `VALID_LEVELS` nos dois scripts de teste.
 * **Escaping de chaves:** os templates passam por `.format()`, então qualquer chave literal dentro deles deve ser duplicada (`{{ }}`). O único placeholder com chave simples é `{input_code}`.
+* **Serialização segura de atributos:** os templates `medium` e `fine` exigem o helper `_attr(v)` no script instrumentado e proíbem `json.dumps` de DataFrames. Isso evita a falha silenciosa descrita na seção 6, e o `analisar_prov.py --script` verifica essa convenção.
+* **Análise dos grafos:** novas verificações podem ser adicionadas na função `analisar()` do `analisar_prov.py`.

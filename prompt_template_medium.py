@@ -29,7 +29,11 @@ Você é um engenheiro de software especialista em proveniência de dados (W3C-P
 ## Regras Técnicas e de Saída
 - Imports obrigatórios: `import prov.model as prov`, `import json`, `from datetime import datetime, timezone`.
 - Namespace padrão: `d.add_namespace('ex', 'http://example.org/')`.
-- Converta valores mutáveis (`list`, `dict`, `set`) em atributos para `str(valor)` ou `json.dumps(valor)`.
+- **Serialização segura de atributos (CRÍTICO):** inclua no topo do script o helper `_attr(v)` (definido no exemplo abaixo) e passe TODO valor de atributo de `d.entity(...)` por ele (`{{'prov:value': _attr(valor)}}`).
+  - **NUNCA** passe `pandas.DataFrame`, `Series`, `ndarray` ou objetos arbitrários para `json.dumps(...)`: isso lança `TypeError`.
+  - Para `DataFrame`, registre apenas metadados leves: `{{'ex:shape': str(df.shape), 'ex:columns': str(list(df.columns))}}`. Nunca registre o conteúdo das linhas.
+- **A instrumentação NUNCA pode lançar exceção.** Se o código de captura ficar dentro de um bloco `try/except` do script original, uma falha de serialização será engolida pelo `except` original, a função retornará antes do fim e o grafo ficará truncado sem nenhum aviso. Por isso, atributos devem ser sempre strings seguras.
+- Não altere a semântica nem interrompa a execução do código original.
 - Salve EXATAMENTE em `'provenance_w3c.json'` com `format='json'`.
 - Se houver lógica Python executável, o script DEVE gerar proveniência válida.
 
@@ -53,6 +57,14 @@ d = prov.ProvDocument()
 d.add_namespace('ex', 'http://example.org/')
 a_script = d.agent('ex:script_executor')
 
+def _attr(v):  # string segura para atributos PROV; nunca levanta exceção
+    try:
+        if isinstance(v, (list, dict, tuple, set)):
+            return json.dumps(v, default=str)
+        return str(v)
+    except Exception:
+        return '<' + type(v).__name__ + '>'
+
 # Parâmetros e Dados Iniciais
 t_start = datetime.now(timezone.utc)
 limiar = 15.0
@@ -61,8 +73,8 @@ t_end = datetime.now(timezone.utc)
 
 act_init = d.activity('ex:inicializar_dados', startTime=t_start, endTime=t_end)
 d.wasAssociatedWith(act_init, a_script)
-e_limiar = d.entity('ex:limiar_v1', {{'prov:value': str(limiar)}})
-e_dados = d.entity('ex:dados_v1', {{'prov:value': json.dumps(dados)}})
+e_limiar = d.entity('ex:limiar_v1', {{'prov:value': _attr(limiar)}})
+e_dados = d.entity('ex:dados_v1', {{'prov:value': _attr(dados)}})
 d.wasGeneratedBy(e_limiar, act_init)
 d.wasGeneratedBy(e_dados, act_init)
 
@@ -75,7 +87,7 @@ act_filter = d.activity('ex:filtrar_dados', startTime=t_start, endTime=t_end)
 d.wasAssociatedWith(act_filter, a_script)
 d.used(act_filter, e_dados)
 d.used(act_filter, e_limiar)
-e_filtrados = d.entity('ex:filtrados_v1', {{'prov:value': json.dumps(filtrados)}})
+e_filtrados = d.entity('ex:filtrados_v1', {{'prov:value': _attr(filtrados)}})
 d.wasGeneratedBy(e_filtrados, act_filter)
 d.wasDerivedFrom(e_filtrados, e_dados)
 
@@ -87,7 +99,7 @@ t_end = datetime.now(timezone.utc)
 act_agg = d.activity('ex:calcular_media', startTime=t_start, endTime=t_end)
 d.wasAssociatedWith(act_agg, a_script)
 d.used(act_agg, e_filtrados)
-e_media = d.entity('ex:media_v1', {{'prov:value': str(media)}})
+e_media = d.entity('ex:media_v1', {{'prov:value': _attr(media)}})
 d.wasGeneratedBy(e_media, act_agg)
 d.wasDerivedFrom(e_media, e_filtrados)
 

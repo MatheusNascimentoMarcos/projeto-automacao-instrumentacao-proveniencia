@@ -1,0 +1,5 @@
+﻿arquivo;nível;E;A;Ag;nós;used;wGB;wDF;wAW;wIB;arestas;invariantes;truncado?
+ETL_provenance_coarse.json;coarse;4;3;1;8;3;3;3;3;0;12;OK;não
+ETL_provenance_medium2.json;medium;7;5;1;13;6;5;4;5;0;20;OK;não
+ETL_provenance_medium3.json;medium;9;7;1;17;8;8;6;7;0;29;OK;não
+ETL_provenance_medium4.json;medium;8;7;1;16;7;6;6;7;0;26;OK;SUSPEITO
